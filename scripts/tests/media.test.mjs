@@ -96,11 +96,12 @@ test('large source splits within one task-wide budget including response bodies'
   const parts = await Promise.all(Array.from({ length: 6 }, (_, i) => download(`${segmentUrl}?n=${i}`)));
   for (const part of parts) assert.deepEqual(new Uint8Array(part), data);
   assert.equal(peak, 3);
-  assert.equal(seen.filter(([range]) => range === 'bytes=0-0').length, 6);
-  assert.ok(seen.some(([range, tag]) => range === 'bytes=0-1048575' && tag === '"fixture-v1"'));
+  assert.equal(seen.filter(([range]) => range === 'bytes=0-0').length, 0);
+  assert.equal(seen.length, 1 + 6 * 2);
+  assert.ok(seen.some(([range, tag]) => range === 'bytes=1048576-2097151' && tag === '"fixture-v1"'));
 });
 
-test('uses probe 200 once, without a duplicate GET', async () => {
+test('uses a 200 response to a range request once and cools down', async () => {
   const seen = [];
   const download = createSegmentFetcher(2, async (_url, { headers }) => {
     seen.push(headers.get('Range'));
@@ -109,10 +110,31 @@ test('uses probe 200 once, without a duplicate GET', async () => {
   await download(segmentUrl);
   await download(segmentUrl);
   await download(segmentUrl);
-  assert.deepEqual(seen, [null, 'bytes=0-0', null]);
+  assert.deepEqual(seen, [null, 'bytes=0-1048575', null]);
 });
 
-test('malformed split aborts remaining requests then falls back to one whole segment', async () => {
+test('starts the tail as soon as first headers arrive, without waiting for the first body', { timeout: 2000 }, async () => {
+  let release;
+  let tailStarted = false;
+  const download = createSegmentFetcher(2, async (_url, { headers }) => {
+    const range = headers.get('Range');
+    if (range === 'bytes=0-1048575') {
+      return new Response(new ReadableStream({
+        start(controller) { release = () => { controller.enqueue(data.subarray(0, 1048576)); controller.close(); }; },
+      }), { status: 206, headers: { 'Content-Range': 'bytes 0-1048575/2097152' } });
+    }
+    if (range === 'bytes=1048576-2097151') {
+      tailStarted = true;
+      release();
+    }
+    return serve(range);
+  });
+  await download(segmentUrl);
+  assert.deepEqual(new Uint8Array(await download(segmentUrl)), data);
+  assert.equal(tailStarted, true);
+});
+
+test('mismatched tail aborts the active sibling before a whole-segment fallback', { timeout: 2000 }, async () => {
   let siblingAborted = false;
   let wholeRequests = 0;
   const download = createSegmentFetcher(2, async (_url, { headers, signal }) => {
@@ -121,18 +143,36 @@ test('malformed split aborts remaining requests then falls back to one whole seg
       if (++wholeRequests === 2) assert.ok(siblingAborted);
       return serve(null);
     }
-    if (range === 'bytes=0-0') return serve(range);
-    if (range === 'bytes=0-1048575') return new Response(null, {
-      status: 206, headers: { 'Content-Range': 'bytes 1-1048576/2097152' },
-    });
-    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => {
-      siblingAborted = true;
-      reject(signal.reason);
-    }, { once: true }));
+    if (range === 'bytes=0-1048575') return new Response(new ReadableStream({
+      start(controller) {
+        signal.addEventListener('abort', () => {
+          siblingAborted = true;
+          controller.error(signal.reason);
+        }, { once: true });
+      },
+    }), { status: 206, headers: { 'Content-Range': 'bytes 0-1048575/2097152', ETag: '"v1"' } });
+    const tail = serve(range);
+    tail.headers.set('ETag', '"v2"');
+    return tail;
   });
   await download(segmentUrl);
   assert.deepEqual(new Uint8Array(await download(segmentUrl)), data);
   assert.equal(wholeRequests, 2);
+});
+
+test('a clipped first range that contains the full small segment needs no tail', async () => {
+  const seen = [];
+  const download = createSegmentFetcher(2, async (_url, { headers }) => {
+    const range = headers.get('Range');
+    seen.push(range);
+    if (range) return new Response(Uint8Array.of(12, 34), {
+      status: 206, headers: { 'Content-Range': 'bytes 0-1/2' },
+    });
+    return serve(null);
+  });
+  await download(segmentUrl);
+  assert.deepEqual(new Uint8Array(await download(segmentUrl)), Uint8Array.of(12, 34));
+  assert.deepEqual(seen, [null, 'bytes=0-1048575']);
 });
 
 test('explicit HLS BYTERANGE rejects full responses and truncated data', async () => {

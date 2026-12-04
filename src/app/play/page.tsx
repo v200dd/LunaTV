@@ -18,6 +18,7 @@ import OptimizedHlsLoader from '@/lib/hls-loader';
 import { createVodPrefetch } from '@/lib/hls-vod-prefetch';
 import { collectPlaybackProbes } from '@/lib/playback-probes';
 import { createPlaybackProgress } from '@/lib/playback-progress';
+import { getResumeStart, preconnectPlaybackOrigin } from '@/lib/playback-origin';
 import type { DanmuManualOverride } from '@/hooks/useDanmu';
 import DownloadEpisodeSelector from '@/components/download/DownloadEpisodeSelector';
 import DanmuManualMatchModal, { type DanmuManualSelection } from '@/components/DanmuManualMatchModal';
@@ -3965,6 +3966,10 @@ function PlayPageClient() {
   };
 
   useEffect(() => {
+    preconnectPlaybackOrigin(videoUrl);
+  }, [videoUrl]);
+
+  useEffect(() => {
     // 异步初始化播放器，避免SSR问题
     const initPlayer = async () => {
       if (
@@ -4292,6 +4297,8 @@ function PlayPageClient() {
             const prefetch = createVodPrefetch(isMobile);
             // 🚀 根据 HLS.js 官方源码的最佳实践配置
             const hls = new Hls({
+              // Prefer the known resume fragment rather than downloading the opening then seeking.
+              startPosition: getResumeStart(resumeTimeRef.current),
               debug: false,
               enableWorker: true,
               // 关闭低延迟模式以改善点播体验 - Issue #194
@@ -5684,7 +5691,10 @@ function PlayPageClient() {
             if (duration && target >= duration - 2) {
               target = Math.max(0, duration - 5);
             }
-            artPlayerRef.current.currentTime = target;
+            // hls.js may already have started at the saved position.
+            if (Math.abs(artPlayerRef.current.currentTime - target) > 0.25) {
+              artPlayerRef.current.currentTime = target;
+            }
             console.log('成功恢复播放进度到:', resumeTimeRef.current);
           } catch (err) {
             console.warn('恢复播放进度失败:', err);

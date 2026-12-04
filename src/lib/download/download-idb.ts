@@ -102,28 +102,38 @@ function openTasksDB(): Promise<IDBDatabase> {
 /**
  * 打开片段数据库（使用 Storage Bucket 或主数据库）
  */
+const segmentConnections = new WeakMap<IDBFactory, Promise<IDBDatabase>>();
+
 function openSegmentsDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const idbFactory = segmentsBucket?.indexedDB || indexedDB;
-    const dbName = segmentsBucket ? DB_NAME : DB_NAME;
+  const factory = segmentsBucket?.indexedDB || indexedDB;
+  const cached = segmentConnections.get(factory);
+  if (cached) return cached;
 
-    const request = idbFactory.open(dbName, DB_VERSION);
-
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
+    const request = factory.open(DB_NAME, DB_VERSION);
     request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
-
-    request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-
-      // 创建片段存储
+    request.onsuccess = () => {
+      const db = request.result;
+      const invalidate = () => {
+        if (segmentConnections.get(factory) === opening) segmentConnections.delete(factory);
+      };
+      db.onclose = invalidate;
+      db.onversionchange = () => { invalidate(); db.close(); };
+      resolve(db);
+    };
+    request.onupgradeneeded = () => {
+      const db = request.result;
       if (!db.objectStoreNames.contains(SEGMENTS_STORE)) {
-        const segmentStore = db.createObjectStore(SEGMENTS_STORE, {
-          keyPath: ['taskId', 'segmentIndex'],
-        });
+        const segmentStore = db.createObjectStore(SEGMENTS_STORE, { keyPath: ['taskId', 'segmentIndex'] });
         segmentStore.createIndex('taskId', 'taskId', { unique: false });
       }
     };
   });
+  segmentConnections.set(factory, opening);
+  void opening.catch(() => {
+    if (segmentConnections.get(factory) === opening) segmentConnections.delete(factory);
+  });
+  return opening;
 }
 
 /**
@@ -172,77 +182,32 @@ export async function saveTask(
   });
 }
 
-/**
- * 保存片段到 IndexedDB（使用 Storage Bucket 隔离）
- */
-export async function saveSegment(
-  taskId: string,
-  segmentIndex: number,
-  data: ArrayBuffer
-): Promise<void> {
-  try {
-    const db = await openSegmentsDB();
-    const transaction = db.transaction([SEGMENTS_STORE], 'readwrite');
-    const store = transaction.objectStore(SEGMENTS_STORE);
-
-    const storedSegment: StoredSegment = {
-      taskId,
-      segmentIndex,
-      data: new Blob([data]),
-      createdAt: Date.now(),
-    };
-
-    return new Promise((resolve, reject) => {
-      const request = store.put(storedSegment);
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
-    });
-  } catch (error) {
-    // 如果是 QuotaExceededError，忽略（磁盘空间不足）
-    if (error instanceof DOMException && error.name === 'QuotaExceededError') {
-      console.warn('IndexedDB quota exceeded, segment not saved:', taskId, segmentIndex);
-      return;
-    }
-    throw error;
-  }
+/** Save a checkpoint only after IndexedDB has committed the transaction. */
+export function saveSegment(taskId: string, segmentIndex: number, data: ArrayBuffer): Promise<void> {
+  return saveSegmentsBatch([{ taskId, segmentIndex, data }]);
 }
 
-/**
- * 批量保存片段（性能优化）
- */
 export async function saveSegmentsBatch(
-  segments: Array<{ taskId: string; segmentIndex: number; data: ArrayBuffer }>
+  segments: Array<{ taskId: string; segmentIndex: number; data: ArrayBuffer }>,
 ): Promise<void> {
-  if (segments.length === 0) return;
-
-  try {
-    const db = await openSegmentsDB();
-    const transaction = db.transaction([SEGMENTS_STORE], 'readwrite');
-    const store = transaction.objectStore(SEGMENTS_STORE);
-
-    const promises = segments.map(({ taskId, segmentIndex, data }) => {
-      const storedSegment: StoredSegment = {
-        taskId,
-        segmentIndex,
-        data: new Blob([data]),
-        createdAt: Date.now(),
-      };
-
-      return new Promise<void>((resolve, reject) => {
-        const request = store.put(storedSegment);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
-    });
-
-    await Promise.all(promises);
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'QuotaExceededError') {
-      console.warn('IndexedDB quota exceeded during batch save');
-      return;
+  if (!segments.length) return;
+  const db = await openSegmentsDB();
+  const transaction = db.transaction(SEGMENTS_STORE, 'readwrite');
+  return new Promise<void>((resolve, reject) => {
+    let putError: unknown;
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(putError ?? transaction.error ?? new Error('IndexedDB transaction aborted'));
+    try {
+      const store = transaction.objectStore(SEGMENTS_STORE);
+      const now = Date.now();
+      for (const { taskId, segmentIndex, data } of segments) {
+        store.put({ taskId, segmentIndex, data: new Blob([data]), createdAt: now } satisfies StoredSegment);
+      }
+    } catch (error) {
+      putError = error;
+      try { transaction.abort(); } catch { reject(error); }
     }
-    throw error;
-  }
+  });
 }
 
 /**
