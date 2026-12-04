@@ -235,9 +235,14 @@ export function DownloadProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // 如果已经在下载中，不重复启动
-      if (taskControllers.current.has(taskId)) {
-        console.log('[DownloadContext] 任务已经在下载中，跳过');
+      // Resume the existing workers instead of opening a second download.
+      const active = taskControllers.current.get(taskId);
+      if (active) {
+        if (active.pauseController.getPaused() && !active.abortController.signal.aborted) {
+          active.pauseController.resume();
+          updateTask(taskId, { status: 'downloading' });
+          await updateTaskStatus(taskId, 'downloading');
+        }
         return;
       }
 
@@ -274,12 +279,14 @@ export function DownloadProvider({ children }: { children: React.ReactNode }) {
           taskId // 传递 taskId 用于保存片段到 IndexedDB
         );
 
+        if (abortController.signal.aborted) return;
+
         // 下载完成
         console.log('[DownloadContext] 下载完成:', task.title);
         updateTask(taskId, { status: 'done' });
         await updateTaskStatus(taskId, 'done');
       } catch (error: unknown) {
-        if (error instanceof Error && error.name === 'AbortError') {
+        if (abortController.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
           // 用户取消
           console.log('[DownloadContext] 下载已取消:', task.title);
         } else {
@@ -303,7 +310,10 @@ export function DownloadProvider({ children }: { children: React.ReactNode }) {
       if (controllers) {
         controllers.pauseController.pause();
         updateTask(taskId, { status: 'pause' });
-        await updateTaskStatus(taskId, 'pause');
+        await controllers.pauseController.flushCheckpoints();
+        if (!controllers.abortController.signal.aborted && controllers.pauseController.getPaused()) {
+          await updateTaskStatus(taskId, 'pause');
+        }
       }
     },
     [updateTask]
@@ -312,15 +322,13 @@ export function DownloadProvider({ children }: { children: React.ReactNode }) {
   const cancelTask = useCallback(
     async (taskId: string) => {
       const controllers = taskControllers.current.get(taskId);
-      if (controllers) {
-        controllers.abortController.abort();
-        taskControllers.current.delete(taskId);
-      }
-
-      // 从任务列表中移除
+      controllers?.abortController.abort();
+      controllers?.pauseController.destroy();
       setTasks(prev => prev.filter(task => task.id !== taskId));
 
-      // 从 IndexedDB 中删除
+      // Wait for previously queued transactions before deleting their rows.
+      await controllers?.pauseController.flushCheckpoints();
+      if (taskControllers.current.get(taskId) === controllers) taskControllers.current.delete(taskId);
       await deleteTaskFromIDB(taskId);
     },
     []

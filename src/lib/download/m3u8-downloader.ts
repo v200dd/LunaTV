@@ -8,7 +8,8 @@ import CryptoJS from 'crypto-js';
 
 import { StreamingTransmuxer, transmuxTSToMP4 } from './mp4-transmuxer';
 import { getRandomUserAgent, DEFAULT_USER_AGENT } from '../user-agent';
-import { saveSegment } from './download-idb';
+import { createCheckpointQueue } from './checkpoint-queue';
+import { saveSegmentsBatch } from './download-idb';
 import { createSegmentFetcher } from './segment-fetch';
 
 export type StreamSaverMode = 'disabled' | 'service-worker' | 'file-system';
@@ -21,6 +22,15 @@ export class PauseResumeController {
   private isPaused = false;
   private resumeResolve: (() => void) | null = null;
   private pausePromise: Promise<void> | null = null;
+  private flushCheckpointQueue?: () => Promise<void>;
+
+  setCheckpointFlush(flush: () => Promise<void>) {
+    this.flushCheckpointQueue = flush;
+  }
+
+  async flushCheckpoints() {
+    await this.flushCheckpointQueue?.();
+  }
 
   pause() {
     if (!this.isPaused) {
@@ -491,6 +501,8 @@ export async function downloadM3U8Video(
 ): Promise<void> {
   concurrency = Math.min(16, Math.max(1, Math.trunc(concurrency) || 1));
   const fetchSegment = createSegmentFetcher(concurrency);
+  const checkpoints = taskId ? createCheckpointQueue(saveSegmentsBatch, { maxItems: Math.min(concurrency, 6) }) : undefined;
+  if (checkpoints) pauseResumeController?.setCheckpointFlush(checkpoints.flush);
   const { startSegment, endSegment } = task.rangeDownload;
   const totalSegments = endSegment - startSegment + 1;
 
@@ -680,6 +692,7 @@ export async function downloadM3U8Video(
       try {
         // 等待所有待写入的数据完成
         await flushPendingWrites();
+        await checkpoints?.flush();
 
         // 如果使用了流式转码器，需要先完成转码
         if (streamingTransmuxer) {
@@ -805,9 +818,10 @@ export async function downloadM3U8Video(
       }
 
       // 保存片段到 IndexedDB（支持断点续传）
-      if (taskId) {
+      if (signal?.aborted) throw new DOMException('下载已取消', 'AbortError');
+      if (taskId && checkpoints) {
         try {
-          await saveSegment(taskId, index, segmentData);
+          await checkpoints.enqueue({ taskId, segmentIndex: index, data: segmentData }, segmentData.byteLength);
         } catch (error) {
           // IndexedDB 保存失败不影响下载继续
           console.warn('片段保存到 IndexedDB 失败:', index, error);

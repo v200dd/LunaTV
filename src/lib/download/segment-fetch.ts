@@ -3,6 +3,7 @@ export type ByteRange = { offset: number; length: number };
 const SPLIT_THRESHOLD = 2 * 1024 * 1024;
 const MAX_PROFILES = 64;
 const MAX_SPLIT_SIZE = 32 * 1024 * 1024;
+const RANGE_COOLDOWN_MS = 30000;
 
 function reason(signal?: AbortSignal) {
   return signal?.reason ?? new DOMException('Download cancelled', 'AbortError');
@@ -86,6 +87,27 @@ async function readRange(response: Response, start: number, end: number, total?:
   return { data, total: range.total };
 }
 
+async function copyRangeBody(response: Response, output: Uint8Array, start: number, end: number) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('下载失败: 分片响应为空');
+  let cursor = start;
+  let completed = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (cursor + value.byteLength > end + 1) throw new Error('下载失败: 分片长度不匹配');
+      output.set(value, cursor);
+      cursor += value.byteLength;
+    }
+    if (cursor !== end + 1) throw new Error('下载失败: 分片长度不匹配');
+    completed = true;
+  } finally {
+    if (!completed) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 function profileKey(url: string) {
   try {
     const parsed = new URL(url, globalThis.location?.href ?? 'http://localhost');
@@ -102,7 +124,14 @@ function profileKey(url: string) {
 export function createSegmentFetcher(concurrency: number, fetchImpl: typeof fetch = fetch) {
   const limit = Math.min(16, Math.max(1, Math.trunc(concurrency) || 1));
   const run = createLimiter(limit);
-  const profiles = new Map<string, boolean>();
+  const profiles = new Map<string, { size: number; retryAfter: number }>();
+  const remember = (key: string, size: number, retryAfter = 0) => {
+    if (!profiles.has(key) && profiles.size >= MAX_PROFILES) {
+      const first = profiles.keys().next();
+      if (!first.done) profiles.delete(first.value);
+    }
+    profiles.set(key, { size, retryAfter });
+  };
 
   return async (
     url: string,
@@ -135,57 +164,79 @@ export function createSegmentFetcher(concurrency: number, fetchImpl: typeof fetc
       return request(async (response) => (await readRange(response, range.offset, end)).data, range.offset, end);
     }
 
-    const readFull = async (response: Response, fromProbe = false) => {
+    const readFull = async (response: Response, disableSplit = false) => {
       if (response.status !== 200) {
         await discard(response);
         throw new Error(`下载失败: ${response.status}`);
       }
       const data = await response.arrayBuffer();
-      if (!profiles.has(key) && profiles.size >= MAX_PROFILES) {
-        const first = profiles.keys().next();
-        if (!first.done) profiles.delete(first.value);
+      if (disableSplit) remember(key, 0, Date.now() + RANGE_COOLDOWN_MS);
+      else if ((profiles.get(key)?.retryAfter ?? 0) <= Date.now()) {
+        remember(key, response.headers.get('Accept-Ranges')?.toLowerCase() === 'bytes' ? data.byteLength : 0);
       }
-      profiles.set(key, !fromProbe && data.byteLength >= SPLIT_THRESHOLD && data.byteLength <= MAX_SPLIT_SIZE &&
-        response.headers.get('Accept-Ranges')?.toLowerCase() === 'bytes');
       return data;
     };
 
-    // The first/small/unknown segment is one normal GET, not a 0-0 probe
-    // followed by the same download. Learn eligibility from a full response.
-    if (limit > 1 && profiles.get(key)) {
+    const profile = profiles.get(key);
+    const size = profile?.size ?? 0;
+    // The first range contains useful bytes. Its headers give us the total while
+    // its body is still arriving, so the remaining range may start in parallel.
+    if (limit > 1 && size >= SPLIT_THRESHOLD && size <= MAX_SPLIT_SIZE) {
+      const firstEnd = Math.ceil(size / 2) - 1;
+      const group = new AbortController();
+      const unlink = forwardAbort(signal, group);
+      let tail: Promise<void> | undefined;
+      let tailError: unknown;
+      let tailFailed = false;
       try {
-        const probe = await request(async (response) => {
-          if (response.status === 200) return { full: await readFull(response, true) };
-          const { total } = await readRange(response, 0, 0);
-          const etag = response.headers.get('ETag');
-          return { total, etag: etag?.startsWith('"') ? etag : undefined };
-        }, 0, 0);
-        if (probe.full) return probe.full;
-        if (probe.total && probe.total >= SPLIT_THRESHOLD && probe.total <= MAX_SPLIT_SIZE) {
-          const total = probe.total;
-          const middle = Math.ceil(total / 2);
-          const group = new AbortController();
-          const unlink = forwardAbort(signal, group);
-          const ranges = [[0, middle - 1], [middle, total - 1]].map(([start, end]) =>
-            request((response) => readRange(response, start, end, total), start, end, group.signal, probe.etag));
-          try {
-            const [left, right] = await Promise.all(ranges);
-            const result = new Uint8Array(total);
-            result.set(new Uint8Array(left.data));
-            result.set(new Uint8Array(right.data), middle);
-            return result.buffer;
-          } catch (error) {
-            group.abort();
-            await Promise.allSettled(ranges);
-            throw error;
-          } finally {
-            unlink();
+        const result = await request(async (response) => {
+          if (response.status === 200) return { data: await readFull(response, true), total: 0 };
+          const range = parseContentRange(response.headers.get('Content-Range'));
+          const total = range?.total;
+          if (response.status !== 206 || !range || !total || total > MAX_SPLIT_SIZE ||
+              range.start !== 0 || range.end !== Math.min(firstEnd, total - 1)) {
+            await discard(response);
+            throw new Error(`下载失败: ${response.status}（首段 Content-Range 不匹配）`);
           }
-        }
-      } catch {
+          const data = new Uint8Array(total);
+          const end = range.end;
+          if (end + 1 < total) {
+            const version = response.headers.get('ETag');
+            const ifRange = version?.startsWith('"') ? version : undefined;
+            // Queue the second request, but release the first request's permit
+            // as soon as its body is consumed. Never wait on a queued permit
+            // from inside another permit, even when all workers split at once.
+            tail = request(async (response) => {
+              const rest = parseContentRange(response.headers.get('Content-Range'));
+              const tailVersion = response.headers.get('ETag');
+              if (response.status !== 206 || rest?.start !== end + 1 || rest.end !== total - 1 ||
+                  rest.total !== total || (version && tailVersion && version !== tailVersion)) {
+                await discard(response);
+                throw new Error(`下载失败: ${response.status}（后段 Content-Range 或版本不匹配）`);
+              }
+              await copyRangeBody(response, data, end + 1, total - 1);
+            }, end + 1, total - 1, group.signal, ifRange).catch((error) => {
+              tailError = error;
+              tailFailed = true;
+              group.abort(error);
+            });
+          }
+          await copyRangeBody(response, data, 0, end);
+          return { data: data.buffer, total };
+        }, 0, firstEnd, group.signal);
+        await tail;
+        if (tailFailed) throw tailError;
         throwIfAborted(signal);
-        // Do not keep splitting after the origin returns malformed ranges.
+        if (result.total && (profiles.get(key)?.retryAfter ?? 0) <= Date.now()) remember(key, result.total);
+        return result.data;
+      } catch (error) {
+        group.abort(error);
+        await tail;
+        throwIfAborted(signal);
+        remember(key, 0, Date.now() + RANGE_COOLDOWN_MS);
         return request((response) => readFull(response, true));
+      } finally {
+        unlink();
       }
     }
     return request((response) => readFull(response));

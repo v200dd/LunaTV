@@ -68,7 +68,7 @@ This project is for educational purposes only. Do not use for commercial purpose
 - **Video Resolution Filtering**: Auto-infer video stream resolution with resolution-based source filtering
 - **HLS VOD Prefetch**: Preloads the actual next playlist fragment with in-flight request reuse, seek/quality-switch cancellation, and data-saver support.
 - **Faster Playback Startup**: Bounded source selection starts playback without waiting for every probe; playback progress updates only their consumers.
-- **Chunked Segment Download**: Range-capable sources can use a two-way split for 2–32 MiB segments. All requests count against one per-task concurrency limit.
+- **Chunked Segment Download**: For range-capable 2–32 MiB segments, the first data request also discovers the length, eliminating the separate probe. Resume checkpoints are committed to IndexedDB in batches.
 
 ### 🔔 Content Tracking System
 
