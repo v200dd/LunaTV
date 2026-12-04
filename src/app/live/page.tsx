@@ -1745,7 +1745,7 @@ function LivePageClient() {
         }
       }),
 
-      /* 优化的 HLS Loader：直连模式 + 源标识 + 并发分片预取 */
+      /* 直播保持 HLS.js 原生调度，仅保留直连模式和源标识。 */
       loader: class extends OptimizedHlsLoader {
         constructor(config: any) {
           super({

@@ -4,7 +4,7 @@
 
 'use client';
 
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react';
 import { createPortal } from 'react-dom';
 import Hls from 'hls.js';
 import { Heart, ChevronUp, Download, X } from 'lucide-react';
@@ -15,6 +15,9 @@ import { useDownload } from '@/contexts/DownloadContext';
 import { normalizeDownloadSource } from '@/lib/download';
 import { useDanmu } from '@/hooks/useDanmu';
 import OptimizedHlsLoader from '@/lib/hls-loader';
+import { createVodPrefetch } from '@/lib/hls-vod-prefetch';
+import { collectPlaybackProbes } from '@/lib/playback-probes';
+import { createPlaybackProgress } from '@/lib/playback-progress';
 import type { DanmuManualOverride } from '@/hooks/useDanmu';
 import DownloadEpisodeSelector from '@/components/download/DownloadEpisodeSelector';
 import DanmuManualMatchModal, { type DanmuManualSelection } from '@/components/DanmuManualMatchModal';
@@ -217,6 +220,19 @@ interface WakeLockSentinel {
   removeEventListener(type: 'release', listener: () => void): void;
 }
 
+type ProgressFeaturesProps = Omit<ComponentProps<typeof SkipController>, 'currentTime' | 'duration'> & {
+  progress: ReturnType<typeof createPlaybackProgress>;
+  detail: SearchResult | null;
+};
+
+function PlaybackProgressFeatures({ progress, detail, ...skip }: ProgressFeaturesProps) {
+  const { currentTime, duration } = useSyncExternalStore(progress.subscribe, progress.getSnapshot, progress.getServerSnapshot);
+  usePrefetchNextEpisode({
+    detail, currentEpisodeIndex: skip.episodeIndex ?? 0, currentTime, duration, source: skip.source, id: skip.id,
+  });
+  return <SkipController {...skip} currentTime={currentTime} duration={duration} />;
+}
+
 function PlayPageClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -281,8 +297,7 @@ function PlayPageClient() {
 
   // SkipController 相关状态
   const [isSkipSettingOpen, setIsSkipSettingOpen] = useState(false);
-  const [currentPlayTime, setCurrentPlayTime] = useState(0);
-  const [videoDuration, setVideoDuration] = useState(0);
+  const [playbackProgress] = useState(createPlaybackProgress);
 
   // 弹幕设置面板状态
   const [isDanmuSettingsPanelOpen, setIsDanmuSettingsPanelOpen] = useState(false);
@@ -1040,16 +1055,6 @@ function PlayPageClient() {
     setCurrentEpisodeIndex,  // 传入切换集数的函数
   });
 
-  // 🚀 数据预取 - 下一集预取（当播放进度达到80%时）
-  usePrefetchNextEpisode({
-    detail,
-    currentEpisodeIndex,
-    currentTime: currentPlayTime,
-    duration: videoDuration,
-    source: currentSource,
-    id: currentId,
-  });
-
   // 🚀 数据预取 - 豆瓣数据预取（当视频加载时）
   usePrefetchDoubanData({
     videoDoubanId: videoDoubanId ? String(videoDoubanId) : null,
@@ -1488,20 +1493,31 @@ function PlayPageClient() {
     }
   };
 
-  // 获取源权重映射
-  const fetchSourceWeights = async (): Promise<Record<string, number>> => {
-    try {
-      const response = await fetch('/api/source-weights');
-      if (!response.ok) {
-        console.warn('获取源权重失败，使用默认权重');
-        return {};
-      }
-      const data = await response.json();
-      return data.weights || {};
-    } catch (error) {
-      console.warn('获取源权重失败:', error);
-      return {};
-    }
+  // 搜索排序和自动选源复用权重，缓存仅限当前播放页。
+  const sourceWeightsRef = useRef<{ until: number; promise: Promise<Record<string, number>> } | null>(null);
+  const fetchSourceWeights = (): Promise<Record<string, number>> => {
+    if (sourceWeightsRef.current && sourceWeightsRef.current.until > Date.now()) return sourceWeightsRef.current.promise;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 650);
+    const entry: NonNullable<typeof sourceWeightsRef.current> = {
+      until: Date.now() + 30000,
+      promise: Promise.resolve().then(async () => {
+        try {
+          const response = await fetch('/api/source-weights', { signal: controller.signal });
+          if (!response.ok) throw new Error('Source weights unavailable');
+          const data = await response.json();
+          return (data.weights || {}) as Record<string, number>;
+        } catch {
+          // Reuse the short-lived fallback instead of issuing a second request in the same startup.
+          entry.until = Date.now() + 5000;
+          return {};
+        } finally {
+          clearTimeout(timeout);
+        }
+      }),
+    };
+    sourceWeightsRef.current = entry;
+    return entry.promise;
   };
 
   // 按权重排序源（权重高的在前）
@@ -1528,7 +1544,8 @@ function PlayPageClient() {
 
   // 播放源优选函数（针对旧iPad做极端保守优化）
   const preferBestSource = async (
-    sources: SearchResult[]
+    sources: SearchResult[],
+    signal: AbortSignal,
   ): Promise<SearchResult> => {
     if (sources.length === 1) return sources[0];
 
@@ -1538,8 +1555,6 @@ function PlayPageClient() {
     console.log('按权重排序后的源:', weightedSources.map(s => `${s.source_name}(${weights[s.source] ?? 50})`));
 
     // 使用全局统一的设备检测结果
-    const _isIPad = /iPad/i.test(userAgent) || (userAgent.includes('Macintosh') && typeof navigator !== 'undefined' && navigator.maxTouchPoints >= 1);
-    const _isIOS = isIOSGlobal;
     const isIOS13 = isIOS13Global;
     const isMobile = isMobileGlobal;
 
@@ -1585,218 +1600,54 @@ function PlayPageClient() {
     // 移动设备使用轻量级测速（仅ping，不创建HLS）
     if (isMobile) {
       console.log('移动设备使用轻量级优选');
-      return await lightweightPreference(weightedSources, weights);
+      return lightweightPreference(weightedSources, weights, signal);
     }
 
     // 桌面设备使用原来的测速方法（控制并发）
-    return await fullSpeedTest(weightedSources, weights);
+    return fullSpeedTest(weightedSources, weights, signal);
   };
 
-  // 轻量级优选：仅测试连通性，不创建video和HLS
-  const lightweightPreference = async (sources: SearchResult[], weights: Record<string, number> = {}): Promise<SearchResult> => {
-    console.log('开始轻量级测速，仅测试连通性');
+  const episodeForProbe = (source: SearchResult) => source.episodes?.[currentEpisodeIndex] || source.episodes?.[0] || '';
 
-    const results = await Promise.all(
-      sources.map(async (source) => {
-        try {
-          if (!source.episodes || source.episodes.length === 0) {
-            return { source, pingTime: 9999, available: false, weight: weights[source.source] ?? 50 };
-          }
-
-          const episodeUrl = source.episodes.length > 1
-            ? source.episodes[1]
-            : source.episodes[0];
-
-          // 仅测试连通性和响应时间
-          const startTime = performance.now();
-          await fetch(episodeUrl, {
-            method: 'HEAD',
-            mode: 'no-cors',
-            signal: AbortSignal.timeout(3000) // 3秒超时
-          });
-          const pingTime = performance.now() - startTime;
-
-          return {
-            source,
-            pingTime: Math.round(pingTime),
-            available: true,
-            weight: weights[source.source] ?? 50
-          };
-        } catch (error) {
-          console.warn(`轻量级测速失败: ${source.source_name}`, error);
-          return { source, pingTime: 9999, available: false, weight: weights[source.source] ?? 50 };
-        }
-      })
-    );
-
-    // 按权重分组，在同权重组内按ping时间排序
-    const sortedResults = results
-      .filter(r => r.available)
-      .sort((a, b) => {
-        // 首先按权重降序
-        if (a.weight !== b.weight) {
-          return b.weight - a.weight;
-        }
-        // 同权重按ping时间升序
-        return a.pingTime - b.pingTime;
-      });
-
-    if (sortedResults.length === 0) {
-      console.warn('所有源都不可用，返回第一个');
-      return sources[0];
-    }
-
-    console.log('轻量级优选结果:', sortedResults.map(r => 
-      `${r.source.source_name}: ${r.pingTime}ms`
-    ));
-    
-    return sortedResults[0].source;
-  };
-
-  // 完整测速（桌面设备）
-  const fullSpeedTest = async (sources: SearchResult[], weights: Record<string, number> = {}): Promise<SearchResult> => {
-    // 固定并发数测速，避免源数量多时同时创建大量 hls 实例拖垮设备
-    const MAX_CONCURRENT_TEST = 4;
-    // 限制最大测试数量为20个源（平衡速度和覆盖率）
-    const maxTestCount = 20;
-    const topPriorityCount = 5; // 前5个优先级最高的源（已按权重排序）
-
-    // 🎯 混合策略：前5个（高权重）+ 随机15个
-    let sourcesToTest: SearchResult[];
-    if (sources.length <= maxTestCount) {
-      // 如果源总数不超过20个，全部测试
-      sourcesToTest = sources;
-    } else {
-      // 保留前5个（已按权重排序，权重最高的在前）
-      const prioritySources = sources.slice(0, topPriorityCount);
-
-      // 从剩余源中随机选择15个
-      const remainingSources = sources.slice(topPriorityCount);
-      const shuffled = remainingSources.sort(() => 0.5 - Math.random());
-      const randomSources = shuffled.slice(0, maxTestCount - topPriorityCount);
-
-      sourcesToTest = [...prioritySources, ...randomSources];
-    }
-
-    console.log(`开始测速: 共${sources.length}个源，将测试前${topPriorityCount}个高权重源 + 随机${sourcesToTest.length - Math.min(topPriorityCount, sources.length)}个 = ${sourcesToTest.length}个`);
-
-    const allResults: Array<{
-      source: SearchResult;
-      testResult: VideoSourceTestResult;
-    } | null> = new Array(sourcesToTest.length).fill(null);
-
-    let shouldStop = false; // 早停标志
-
-    const testOne = async (index: number) => {
-      if (shouldStop) return;
-
-      const source = sourcesToTest[index];
-      try {
-        // 更新进度：显示当前正在测试的源
-        setSpeedTestProgress({
-          current: index + 1,
-          total: sourcesToTest.length,
-          currentSource: source.source_name,
-        });
-
-        if (!source.episodes || source.episodes.length === 0) {
-          return;
-        }
-
-        const episodeUrl = source.episodes.length > 1
-          ? source.episodes[1]
-          : source.episodes[0];
-
-        const testResult = await getVideoResolutionFromM3u8(episodeUrl, {
-          timeoutMs: 9000,
-        });
-
-        // 更新进度：显示测试结果
-        setSpeedTestProgress({
-          current: index + 1,
-          total: sourcesToTest.length,
-          currentSource: source.source_name,
-          result: `${testResult.quality} | ${testResult.loadSpeed} | ${testResult.pingTime}ms`,
-        });
-
-        allResults[index] = { source, testResult };
-
-        // 🎯 保守策略早停判断：找到高质量源
-        const { quality, speedKBps } = testResult;
-
-        // 优先使用 speedKBps 字段，降级到解析 loadSpeed
-        let speedMBps = 0;
-        if (speedKBps && Number.isFinite(speedKBps) && speedKBps > 0) {
-          speedMBps = speedKBps / 1024;
-        } else {
-          const speedMatch = testResult.loadSpeed.match(/^([\d.]+)\s*MB\/s$/);
-          speedMBps = speedMatch ? parseFloat(speedMatch[1]) : 0;
-        }
-
-        // 🛑 保守策略：只有非常优质的源才早停
-        const is4KHighSpeed = quality === '4K' && speedMBps >= 8;
-        const is2KHighSpeed = quality === '2K' && speedMBps >= 6;
-
-        if (is4KHighSpeed || is2KHighSpeed) {
-          console.log(`✓ 找到顶级优质源: ${source.source_name} (${quality}, ${testResult.loadSpeed})，停止测速`);
-          shouldStop = true;
-        }
-      } catch (error) {
-        console.warn(`测速失败: ${source.source_name}`, error);
-
-        // 更新进度：显示失败
-        setSpeedTestProgress({
-          current: index + 1,
-          total: sourcesToTest.length,
-          currentSource: source.source_name,
-          result: '测速失败',
-        });
-
-        allResults[index] = null;
-      }
-    };
-
-    let cursor = 0;
-    const workers = Array.from(
-      { length: Math.min(MAX_CONCURRENT_TEST, sourcesToTest.length) },
-      async () => {
-        while (cursor < sourcesToTest.length && !shouldStop) {
-          const current = cursor++;
-          await testOne(current);
-          // 任务间延迟，让资源有时间清理
-          if (cursor < sourcesToTest.length && !shouldStop) {
-            await new Promise(resolve => setTimeout(resolve, 200));
-          }
-        }
-      }
-    );
-    await Promise.all(workers);
-
-    // 等待所有测速完成，包含成功和失败的结果
-    // 保存所有测速结果到 precomputedVideoInfo，供 EpisodeSelector 使用（包含错误结果）
-    const newVideoInfoMap = new Map<string, VideoSourceTestResult>();
-    allResults.forEach((result, index) => {
-      const source = sources[index];
-      const sourceKey = `${source.source}-${source.id}`;
-
-      if (result) {
-        // 成功的结果
-        newVideoInfoMap.set(sourceKey, result.testResult);
-      }
+  // 移动端只探测连通性；不把跨域 HEAD 当成视频确实可播放的证明。
+  const lightweightPreference = async (
+    sources: SearchResult[], weights: Record<string, number>, signal: AbortSignal,
+  ): Promise<SearchResult> => {
+    const candidates = sources.filter(episodeForProbe).slice(0, 6);
+    const results = await collectPlaybackProbes(candidates, {
+      concurrency: 2, budgetMs: 2000, settleAfterFirstMs: 250, signal,
+      async probe(source, _index, probeSignal) {
+        const start = performance.now();
+        const response = await fetch(episodeForProbe(source), { method: 'HEAD', mode: 'no-cors', signal: probeSignal });
+        if (!response.ok && response.type !== 'opaque') return;
+        return { source, latency: performance.now() - start };
+      },
     });
+    results.sort((a, b) => (weights[b.source.source] ?? 50) - (weights[a.source.source] ?? 50) || a.latency - b.latency);
+    return results[0]?.source ?? candidates[0] ?? sources[0];
+  };
 
-    // 过滤出成功的结果用于优选计算
-    const successfulResults = allResults.filter(Boolean) as Array<{
-      source: SearchResult;
-      testResult: VideoSourceTestResult;
-    }>;
-
-    setPrecomputedVideoInfo(newVideoInfoMap);
-
-    if (successfulResults.length === 0) {
-      console.warn('所有播放源测速都失败，使用第一个播放源');
-      return sources[0];
+  const fullSpeedTest = async (
+    sources: SearchResult[], weights: Record<string, number>, signal: AbortSignal,
+  ): Promise<SearchResult> => {
+    const candidates = sources.filter(episodeForProbe).slice(0, 8);
+    const successfulResults = await collectPlaybackProbes(candidates, {
+      concurrency: 3, budgetMs: 3200, settleAfterFirstMs: 350, signal,
+      async probe(source, index, probeSignal) {
+        setSpeedTestProgress({ current: index + 1, total: candidates.length, currentSource: source.source_name });
+        const testResult = await getVideoResolutionFromM3u8(applyVideoPlayProxy(episodeForProbe(source)), {
+          timeoutMs: 3200,
+          signal: probeSignal,
+        });
+        if (probeSignal.aborted || testResult.hasError || testResult.playable === false) return;
+        return { source, testResult };
+      },
+    });
+    if (!signal.aborted) {
+      setSpeedTestProgress(null);
+      setPrecomputedVideoInfo(new Map(successfulResults.map(({ source, testResult }) => [`${source.source}-${source.id}`, testResult])));
     }
+    if (!successfulResults.length) return candidates[0] ?? sources[0];
 
     // 找出所有有效速度的最大值，用于线性映射
     const validSpeeds = successfulResults
@@ -1861,9 +1712,6 @@ function PlayPageClient() {
         }, ${result.testResult.pingTime}ms]`
       );
     });
-
-    // 清除测速进度状态
-    setSpeedTestProgress(null);
 
     return resultsWithScore[0].source;
   };
@@ -2890,6 +2738,7 @@ function PlayPageClient() {
 
   // 进入页面时直接获取全部源信息
   useEffect(() => {
+    const initialization = new AbortController();
     const fetchSourceDetail = async (
       source: string,
       id: string,
@@ -3179,6 +3028,7 @@ function PlayPageClient() {
         // 异步获取其他源信息，不阻塞播放
         setBackgroundSourcesLoading(true);
         fetchSourcesData(searchTitle || videoTitle).then((sources) => {
+          if (initialization.signal.aborted) return;
           // 合并当前源和搜索到的其他源
           const allSources = [...sourcesInfo];
           sources.forEach((source) => {
@@ -3190,6 +3040,7 @@ function PlayPageClient() {
           setAvailableSources(allSources);
           setBackgroundSourcesLoading(false);
         }).catch((err) => {
+          if (initialization.signal.aborted) return;
           console.error('异步获取其他源失败:', err);
           setBackgroundSourcesLoading(false);
         });
@@ -3198,6 +3049,7 @@ function PlayPageClient() {
         sourcesInfo = await fetchSourcesData(searchTitle || videoTitle);
       }
 
+      if (initialization.signal.aborted) return;
       if (!detailData && sourcesInfo.length === 0) {
         setError('未找到匹配结果');
         setLoading(false);
@@ -3250,7 +3102,7 @@ function PlayPageClient() {
         );
 
         if (sourcesToTest.length > 0) {
-          detailData = await preferBestSource(sourcesToTest);
+          detailData = await preferBestSource(sourcesToTest, initialization.signal);
         } else if (excludedSources.length > 0) {
           // 如果只有 emby 源，直接使用第一个
           detailData = excludedSources[0];
@@ -3259,6 +3111,7 @@ function PlayPageClient() {
         }
       }
 
+      if (initialization.signal.aborted) return;
       if (!detailData) {
         setError('未找到匹配结果');
         setLoading(false);
@@ -3276,6 +3129,7 @@ function PlayPageClient() {
         }
       }
 
+      if (initialization.signal.aborted) return;
       setNeedPrefer(false);
       setCurrentSource(detailData.source);
       setCurrentId(detailData.id);
@@ -3301,13 +3155,11 @@ function PlayPageClient() {
       setLoadingStage('ready');
       setLoadingMessage('✨ 准备就绪，即将开始播放...');
 
-      // 短暂延迟让用户看到完成状态
-      setTimeout(() => {
-        setLoading(false);
-      }, 1000);
+      setLoading(false);
     };
 
-    initAll();
+    void initAll();
+    return () => initialization.abort();
   }, [reloadTrigger]); // 添加 reloadTrigger 作为依赖，当它变化时重新执行 initAll
 
   // 播放记录处理
@@ -4437,6 +4289,7 @@ function PlayPageClient() {
             // 获取用户的缓冲模式配置
             const bufferConfig = getHlsBufferConfig();
 
+            const prefetch = createVodPrefetch(isMobile);
             // 🚀 根据 HLS.js 官方源码的最佳实践配置
             const hls = new Hls({
               debug: false,
@@ -4502,21 +4355,21 @@ function PlayPageClient() {
                 },
               },
 
-              /* 优化的 HLS Loader：广告过滤 + 并发分片预取 */
+              // 分片预取与广告过滤独立，原生 HLS 分支仍走浏览器。
+              fLoader: prefetch.loader,
               loader: blockAdEnabledRef.current
                 ? class extends OptimizedHlsLoader {
                     constructor(config: any) {
                       super({
                         ...config,
                         filterAds: true,
-                        enableDirectConnect: false,
-                        sourceKey: '',
                       });
                     }
                   }
                 : Hls.DefaultConfig.loader,
             });
 
+            prefetch.attach(hls, video, Hls.Events);
             hls.loadSource(url);
             hls.attachMedia(video);
             video.hls = hls;
@@ -6020,11 +5873,7 @@ function PlayPageClient() {
       artPlayerRef.current.on('video:timeupdate', () => {
         const currentTime = artPlayerRef.current.currentTime || 0;
         const duration = artPlayerRef.current.duration || 0;
-        const now = performance.now(); // 使用performance.now()更精确
-
-        // 更新 SkipController 所需的时间信息
-        setCurrentPlayTime(currentTime);
-        setVideoDuration(duration);
+        playbackProgress.update(currentTime, duration);
 
         // 保存播放进度逻辑 - 优化保存间隔以减少网络开销
         const saveNow = Date.now();
@@ -6135,55 +5984,33 @@ function PlayPageClient() {
     };
   }, [searchParams.get('source'), searchParams.get('id')]);
 
-  // 返回顶部功能相关
+  // 仅在滚动时更新，不在视频播放期间持续轮询布局。
   useEffect(() => {
-    // 获取滚动位置的函数 - 专门针对 body 滚动
-    const getScrollTop = () => {
-      return document.body.scrollTop || 0;
+    const body = document.body;
+    let frame: number | undefined;
+    const update = () => {
+      frame = undefined;
+      setShowBackToTop(Math.max(window.scrollY, body.scrollTop) > 300);
     };
-
-    // 使用 requestAnimationFrame 持续检测滚动位置
-    let isRunning = false;
-    const checkScrollPosition = () => {
-      if (!isRunning) return;
-
-      const scrollTop = getScrollTop();
-      const shouldShow = scrollTop > 300;
-      setShowBackToTop(shouldShow);
-
-      requestAnimationFrame(checkScrollPosition);
-    };
-
-    // 启动持续检测
-    isRunning = true;
-    checkScrollPosition();
-
-    // 监听 body 元素的滚动事件
-    const handleScroll = () => {
-      const scrollTop = getScrollTop();
-      setShowBackToTop(scrollTop > 300);
-    };
-
-    document.body.addEventListener('scroll', handleScroll, { passive: true });
-
+    const onScroll = () => { frame ??= requestAnimationFrame(update); };
+    update();
+    body.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
     return () => {
-      isRunning = false; // 停止 requestAnimationFrame 循环
-      // 移除 body 滚动事件监听器
-      document.body.removeEventListener('scroll', handleScroll);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      body.removeEventListener('scroll', onScroll);
+      window.removeEventListener('scroll', onScroll);
     };
   }, []);
 
   // 返回顶部功能
   const scrollToTop = () => {
+    const body = document.body;
+    const target = body.scrollTop > 0 ? body : (document.scrollingElement ?? body);
     try {
-      // 根据调试结果，真正的滚动容器是 document.body
-      document.body.scrollTo({
-        top: 0,
-        behavior: 'smooth',
-      });
-    } catch (error) {
-      // 如果平滑滚动完全失败，使用立即滚动
-      document.body.scrollTop = 0;
+      target.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      target.scrollTop = 0;
     }
   };
 
@@ -6322,7 +6149,9 @@ function PlayPageClient() {
 
                 {/* SkipController 组件 */}
                 {currentSource && currentId && detail?.title && (
-                  <SkipController
+                  <PlaybackProgressFeatures
+                    progress={playbackProgress}
+                    detail={detail}
                     source={currentSource}
                     id={currentId}
                     title={detail.title}
@@ -6330,8 +6159,6 @@ function PlayPageClient() {
                     year={videoYear}
                     episodeIndex={currentEpisodeIndex}
                     artPlayerRef={artPlayerRef}
-                    currentTime={currentPlayTime}
-                    duration={videoDuration}
                     isSettingMode={isSkipSettingOpen}
                     onSettingModeChange={setIsSkipSettingOpen}
                     onNextEpisode={handleNextEpisode}

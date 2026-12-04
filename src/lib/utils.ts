@@ -309,14 +309,15 @@ export function formatVideoLoadSpeed(speedKBps?: number): string {
  * 从m3u8地址获取视频质量等级和网络信息
  * @param m3u8Url m3u8播放列表的URL
  * @param options 配置选项
- * @param options.timeoutMs 超时时间（毫秒），默认 5000ms
+ * @param options 测速超时与调用方取消信号
  * @returns Promise<VideoSourceTestResult> 视频质量等级和网络信息（向后兼容）
  */
 export async function getVideoResolutionFromM3u8(
   m3u8Url: string,
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<VideoSourceTestResult> {
-  const { timeoutMs = 5000 } = options;
+  const { timeoutMs = 5000, signal } = options;
+  if (signal?.aborted) throw new DOMException('Source probe cancelled', 'AbortError');
   try {
     // 检测是否为iPad（无论什么浏览器）
     const isIPad = /iPad/i.test(userAgent);
@@ -326,12 +327,12 @@ export async function getVideoResolutionFromM3u8(
       console.log('iPad检测，使用简化测速避免崩溃');
       
       const startTime = performance.now();
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      const timeout = setTimeout(abort, Math.min(timeoutMs, 2000));
       try {
-        await fetch(m3u8Url, { 
-          method: 'HEAD', 
-          mode: 'no-cors',
-          signal: AbortSignal.timeout(2000)
-        });
+        await fetch(m3u8Url, { method: 'HEAD', mode: 'no-cors', signal: controller.signal });
         const pingTime = Math.round(performance.now() - startTime);
         
         return {
@@ -355,6 +356,9 @@ export async function getVideoResolutionFromM3u8(
           playable: false,
           testedAt: Date.now(),
         };
+      } finally {
+        clearTimeout(timeout);
+        signal?.removeEventListener('abort', abort);
       }
     }
     
@@ -373,17 +377,8 @@ export async function getVideoResolutionFromM3u8(
         video.style.left = '-9999px';
       }
 
-      // 测量ping时间
-      const pingStart = performance.now();
+      // Use the real manifest TTFB instead of a duplicate, potentially opaque HEAD.
       let pingTime = 0;
-
-      const pingPromise = fetch(m3u8Url, { method: 'HEAD', mode: 'no-cors' })
-        .then(() => {
-          pingTime = performance.now() - pingStart;
-        })
-        .catch(() => {
-          pingTime = performance.now() - pingStart;
-        });
 
       // 基于最新 hls.js v1.6.13 和设备性能的智能优化配置
       const hlsConfig = {
@@ -449,6 +444,8 @@ export async function getVideoResolutionFromM3u8(
         if (released) return;
         released = true;
         clearTimeout(timeout);
+        signal?.removeEventListener('abort', onAbort);
+        video.onerror = null;
         try {
           if (hls) hls.destroy();
         } catch (e) {
@@ -465,10 +462,20 @@ export async function getVideoResolutionFromM3u8(
         }
       };
 
+      function onAbort() {
+        cleanup();
+        reject(new DOMException('Source probe cancelled', 'AbortError'));
+      }
+
       const timeout = setTimeout(() => {
         cleanup();
         reject(new Error('Timeout loading video metadata'));
       }, timeoutMs);
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       video.onerror = () => {
         cleanup();
@@ -479,11 +486,9 @@ export async function getVideoResolutionFromM3u8(
       let actualSpeedKBps = 0;  // 新增：保存数值型速度
       let hasSpeedCalculated = false;
       let hasMetadataLoaded = false;
-      let fragmentStartTime = 0;
 
-      const checkAndResolve = async () => {
-        if (hasMetadataLoaded && (hasSpeedCalculated || actualLoadSpeed !== '未知')) {
-          await pingPromise;
+      const checkAndResolve = () => {
+        if (!released && hasMetadataLoaded && hasSpeedCalculated) {
           
           const width = video.videoWidth;
           let quality = '未知';
@@ -512,28 +517,20 @@ export async function getVideoResolutionFromM3u8(
         }
       };
 
-      // 监听片段加载
-      hls.on(Hls.Events.FRAG_LOADING, () => {
-        if (!hasSpeedCalculated) {
-          fragmentStartTime = performance.now();
-        }
+      hls.on(Hls.Events.MANIFEST_LOADED, (_event, { stats }) => {
+        pingTime = Math.max(0, stats.loading.first - stats.loading.start);
       });
 
-      hls.on(Hls.Events.FRAG_LOADED, (event: any, data: any) => {
-        if (fragmentStartTime > 0 && data && data.payload && !hasSpeedCalculated) {
-          const loadTime = performance.now() - fragmentStartTime;
-          const size = data.payload.byteLength || 0;
-
-          if (loadTime > 0 && size > 0) {
-            const speedKBps = size / 1024 / (loadTime / 1000);
-            actualSpeedKBps = speedKBps;  // 保存数值型速度
-            actualLoadSpeed = speedKBps >= 1024
-              ? `${(speedKBps / 1024).toFixed(2)} MB/s`
-              : `${speedKBps.toFixed(2)} KB/s`;
-            hasSpeedCalculated = true;
-            checkAndResolve();
-          }
-        }
+      hls.on(Hls.Events.FRAG_LOADED, (_event, { frag, part, payload }) => {
+        if (released || hasSpeedCalculated || part || frag.type !== 'main' || typeof frag.sn !== 'number') return;
+        const { start, end } = frag.stats.loading;
+        const loadTime = end - start;
+        if (loadTime <= 0 || !payload.byteLength) return;
+        const speedKBps = payload.byteLength / 1024 / (loadTime / 1000);
+        actualSpeedKBps = speedKBps;
+        actualLoadSpeed = formatVideoLoadSpeed(speedKBps);
+        hasSpeedCalculated = true;
+        checkAndResolve();
       });
 
       // 监听视频元数据加载完成
@@ -566,14 +563,7 @@ export async function getVideoResolutionFromM3u8(
         }
       });
 
-      // 为分片请求添加时间戳参数破除浏览器缓存
-      hls.config.xhrSetup = function(xhr: XMLHttpRequest, url: string) {
-        const urlWithTimestamp = url.includes('?')
-          ? `${url}&_t=${Date.now()}`
-          : `${url}?_t=${Date.now()}`;
-        xhr.open('GET', urlWithTimestamp, true);
-      };
-
+      // Keep the actual playback URL intact, including any upstream signature.
       // 加载m3u8
       try {
         hls.loadSource(m3u8Url);
@@ -584,6 +574,7 @@ export async function getVideoResolutionFromM3u8(
       }
     });
   } catch (error) {
+    if (signal?.aborted) throw error;
     throw new Error(`测速失败: ${error}`);
   }
 }
