@@ -18,7 +18,7 @@ jobs:
         with:
           node-version: '24'
       - name: Test streaming and range downloads
-        run: node --test scripts/tests/media.test.mjs
+        run: node --test scripts/tests/*.test.mjs
       - name: Validate Docker Compose configuration
         env:
           USERNAME: ci
